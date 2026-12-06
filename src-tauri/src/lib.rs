@@ -59,7 +59,14 @@ fn sync_workflows(
 ) -> Result<Vec<WorkflowRuntimeStatus>, String> {
     for workflow in &workflows {
         engine::validate_graph(workflow)?;
-        database::sync_workflow(&state.db_path, workflow)?;
+        let trusted_downloads_upgrade = workflow.id == "smart-download-organizer-v2"
+            && engine::workflow_signature(workflow)?
+                == engine::workflow_signature(&downloads::smart_organizer_workflow())?;
+        if trusted_downloads_upgrade {
+            database::sync_trusted_upgrade(&state.db_path, workflow)?;
+        } else {
+            database::sync_workflow(&state.db_path, workflow)?;
+        }
     }
     database::statuses(&state.db_path)
 }

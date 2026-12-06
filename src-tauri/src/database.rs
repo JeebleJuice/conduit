@@ -175,6 +175,17 @@ pub(crate) fn sync_workflow(path: &Path, workflow: &Workflow) -> Result<Workflow
     status_for(&connection, &workflow.id)
 }
 
+pub(crate) fn sync_trusted_upgrade(path: &Path, workflow: &Workflow) -> Result<WorkflowRuntimeStatus, String> {
+    let was_enabled = stored_workflow(path, &workflow.id)?
+        .is_some_and(|(_, enabled)| enabled);
+    let status = sync_workflow(path, workflow)?;
+    if !was_enabled {
+        return Ok(status);
+    }
+    approve_preview(path, workflow)?;
+    set_enabled(path, workflow, true)
+}
+
 pub(crate) fn stored_workflow(path: &Path, workflow_id: &str) -> Result<Option<(Workflow, bool)>, String> {
     let connection = open(path)?;
     let stored: Option<(String, bool)> = connection
@@ -532,6 +543,22 @@ mod tests {
         assert!(!status.enabled);
         assert_eq!(status.state, "needs_preview");
         assert!(!is_approved(&path, &workflow).unwrap());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn trusted_builtin_upgrade_preserves_an_enabled_workflow() {
+        let path = std::env::temp_dir().join(format!("conduit-db-test-{}.sqlite3", uuid::Uuid::new_v4()));
+        initialize(&path).unwrap();
+        let mut workflow = sample_workflow();
+        approve_preview(&path, &workflow).unwrap();
+        set_enabled(&path, &workflow, true).unwrap();
+
+        workflow.nodes[1].data.label = "Trusted upgraded action".into();
+        let status = sync_trusted_upgrade(&path, &workflow).unwrap();
+
+        assert!(status.enabled);
+        assert!(is_approved(&path, &workflow).unwrap());
         let _ = std::fs::remove_file(path);
     }
 

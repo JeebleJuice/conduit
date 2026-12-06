@@ -1,11 +1,76 @@
-use crate::models::WorkflowNode;
+use crate::models::{NodeData, Workflow, WorkflowEdge, WorkflowNode};
+use serde_json::Value;
 use std::{
+    collections::HashMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
+
+pub(crate) fn smart_organizer_workflow() -> Workflow {
+    Workflow {
+        id: "smart-download-organizer-v2".into(),
+        name: "Smart download organizer".into(),
+        enabled: true,
+        permissions: vec![
+            "~/Downloads".into(),
+            "~/Documents".into(),
+            "~/Pictures".into(),
+            "~/Videos".into(),
+            "~/Music".into(),
+            "~/Programs".into(),
+        ],
+        nodes: vec![
+            WorkflowNode {
+                id: "smart-trigger".into(),
+                data: NodeData {
+                    label: "Download completed".into(),
+                    kind: "trigger".into(),
+                    node_type: "folder_changed".into(),
+                    config: HashMap::from([("path".into(), Value::String("~/Downloads".into()))]),
+                },
+            },
+            WorkflowNode {
+                id: "smart-sort".into(),
+                data: NodeData {
+                    label: "Classify and move".into(),
+                    kind: "action".into(),
+                    node_type: "organize_downloads".into(),
+                    config: HashMap::from([
+                        ("documentsRoot".into(), Value::String("~/Documents".into())),
+                        ("picturesRoot".into(), Value::String("~/Pictures".into())),
+                        ("videosRoot".into(), Value::String("~/Videos".into())),
+                        ("musicRoot".into(), Value::String("~/Music".into())),
+                        ("archivesRoot".into(), Value::String("~/Documents/Archives".into())),
+                        ("softwareRoot".into(), Value::String("~/Programs".into())),
+                        ("romsRoot".into(), Value::String("~/Programs/Roms".into())),
+                        ("ps2Root".into(), Value::String("~/Programs/PS2".into())),
+                        ("ps4Root".into(), Value::String("~/Programs/PS4".into())),
+                        ("maxFiles".into(), Value::from(50)),
+                    ]),
+                },
+            },
+            WorkflowNode {
+                id: "smart-notify".into(),
+                data: NodeData {
+                    label: "Sorting complete".into(),
+                    kind: "action".into(),
+                    node_type: "notification".into(),
+                    config: HashMap::from([(
+                        "message".into(),
+                        Value::String("New downloads were organized".into()),
+                    )]),
+                },
+            },
+        ],
+        edges: vec![
+            WorkflowEdge { source: "smart-trigger".into(), target: "smart-sort".into() },
+            WorkflowEdge { source: "smart-sort".into(), target: "smart-notify".into() },
+        ],
+    }
+}
 use zip::ZipArchive;
 
 const SAMPLE_LIMIT: u64 = 256 * 1024;
