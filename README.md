@@ -33,7 +33,7 @@ The project now covers the original release stages and advanced-node roadmap:
 - content-aware download routing by signature, extension, filename, and bounded document content;
 - a constrained KMail Cleanup integration with scheduled preview and manual-only reviewed apply;
 - durable schedule claims and optional catch-up windows after downtime;
-- importable templates for downloads, KMail, screenshot filing, OCR, Git notes, webhooks, and phone-photo imports;
+- importable templates for downloads, KMail, screenshot filing, OCR, Git notes with optional reviewed Codex highlights, webhooks, and phone-photo imports;
 - Linux, Windows, and macOS release configuration with draft GitHub releases.
 
 Optional executable nodes are capability-checked. A missing program produces a visible failed run instead of silently skipping the node.

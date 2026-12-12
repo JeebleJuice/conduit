@@ -2,7 +2,7 @@ use crate::engine::workflow_signature;
 use crate::models::{ReversibleOperation, RunRecord, Workflow, WorkflowRuntimeStatus};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) fn open(path: &Path) -> Result<Connection, String> {
     let connection = Connection::open(path).map_err(|error| error.to_string())?;
@@ -393,6 +393,27 @@ pub(crate) fn reversible_operations(path: &Path, run_id: &str) -> Result<Vec<Rev
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string());
     operations
+}
+
+pub(crate) fn written_note(path: &Path, run_id: &str, destination: Option<&str>) -> Result<PathBuf, String> {
+    let connection = open(path)?;
+    let mut statement = connection.prepare(
+        "SELECT operation.destination FROM run_operations operation
+         JOIN runs run ON run.id=operation.run_id
+         WHERE run.id=?1 AND run.status='success' AND operation.action='write_text'
+           AND operation.undone=0 AND operation.destination IS NOT NULL
+           AND (?2 IS NULL OR operation.destination=?2)
+         ORDER BY operation.sequence DESC",
+    ).map_err(|error| error.to_string())?;
+    let rows = statement.query_map(params![run_id, destination], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?;
+    for row in rows {
+        let file = PathBuf::from(row.map_err(|error| error.to_string())?);
+        if file.is_absolute() && file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+            return Ok(file);
+        }
+    }
+    Err("This run has no completed Markdown output to open.".into())
 }
 
 pub(crate) fn mark_operation_undone(path: &Path, run_id: &str, sequence: i64) -> Result<(), String> {

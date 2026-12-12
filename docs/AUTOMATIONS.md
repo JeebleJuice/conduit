@@ -8,6 +8,25 @@ Every Friday at 17:00, the workflow inspects each direct Git repository under `~
 
 The result is written to `~/Documents/Obsidian Notes/Weekly/{date}.md` with Obsidian properties and prompts for wins, blockers, and next-week priorities. A seven-day catch-up window means one missed Friday run can execute after Conduit next starts; SQLite schedule claims prevent the same weekly slot from running twice. The workflow starts disabled and must receive a successful dry-run approval before it can run automatically.
 
+To add a synthesized summary, open **Weekly development note**, select
+**Summarize Dev projects**, and check **Add reviewed Codex highlights**. Run a
+fresh dry run and approve the workflow before enabling the schedule again.
+The dry run displays the data-sharing step without running Codex.
+
+When the workflow runs, it uses the installed Codex CLI’s saved login. It sends
+project names and up to 120 recent commit subjects, sampled across repositories.
+Authors, full paths, commit bodies, and working-tree status stay in the local
+report. Conduit checks the citations, asks Codex to review the claims, and can
+retry the draft once. The highlights appear above **Repository activity**.
+The raw Git activity and weekly review prompts remain in the note. If the
+model or review fails, the note and run results say that only raw Git activity
+was included.
+
+After a manual run, **Open generated note** opens the exact file Conduit wrote in Obsidian.
+You can also open a completed weekly note from **History**. Desktop
+notifications include the saved path. If a note already exists for that date,
+Conduit creates a numbered copy so prior edits are preserved.
+
 ## Smart download organizer
 
 The `Organize downloads` action watches only the top level of `~/Downloads`. Browser partial files ending in `.part`, `.crdownload`, `.download`, or `.tmp` are ignored.

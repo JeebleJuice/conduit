@@ -1,10 +1,11 @@
-use crate::{database, models::{CapabilityStatus, PreviewOperation, ReversibleOperation, WorkflowNode}};
+use crate::{database, models::{CapabilityStatus, PreviewOperation, ReversibleOperation, WorkflowNode}, weekly_codex};
 use reqwest::blocking::Client;
 use std::{
     fs,
     io::Read,
     path::Path,
     process::{Command, Stdio},
+    sync::atomic::AtomicBool,
     thread,
     time::Duration,
 };
@@ -85,9 +86,11 @@ fn first_line(value: &str) -> String {
 }
 
 pub(crate) fn run(
-    operation: &PreviewOperation,
+    operation: &mut PreviewOperation,
     node: &WorkflowNode,
     context: &mut String,
+    highlights: &mut Vec<weekly_codex::NoteHighlights>,
+    cancelled: &AtomicBool,
 ) -> Result<bool, String> {
     match operation.action.as_str() {
         "trash" => {
@@ -134,8 +137,25 @@ pub(crate) fn run(
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(7)
                 .clamp(1, 365);
-            let output = git_workspace_summary(Path::new(repository), since)?;
-            append_context(context, &output);
+            let enrich = weekly_codex::enabled(node);
+            let summary = git_workspace_summary(Path::new(repository), since, enrich)?;
+            if enrich {
+                use weekly_codex::NoteHighlights::{Added, RawOnly};
+                let outcome = if let Some(problem) = summary.evidence_issue {
+                    RawOnly(format!("Codex highlights unavailable. {problem}"))
+                } else if summary.sources.is_empty() {
+                    RawOnly("No recent commits were available for Codex to summarize.".into())
+                } else {
+                    match weekly_codex::synthesize(&summary.sources, cancelled) {
+                        Ok(markdown) => Added(markdown),
+                        Err(error) if error == weekly_codex::CANCELLED => return Err(error),
+                        Err(error) => RawOnly(format!("Codex highlights unavailable. {error}")),
+                    }
+                };
+                operation.warning = Some(outcome.detail().into());
+                highlights.push(outcome);
+            }
+            append_context(context, &summary.raw);
             Ok(true)
         }
         "ocr" => {
@@ -494,20 +514,44 @@ fn git_command(repository: &Path, arguments: &[&str]) -> Result<String, String> 
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn git_workspace_summary(root: &Path, since_days: u64) -> Result<String, String> {
-    let repositories = git_repositories(root)?;
-    if repositories.is_empty() {
-        return Ok("No Git repositories were found in the projects folder.".into());
-    }
+struct WorkspaceSummary {
+    raw: String,
+    sources: Vec<weekly_codex::CommitSource>,
+    evidence_issue: Option<String>,
+}
 
-    let since = format!("--since={since_days} days ago");
+fn weekly_commit_sources(repository: &Path, since: &str, head: &str) -> Result<Vec<weekly_codex::CommitSource>, String> {
+    let output = git_command(repository, &[
+        "log", since, "--no-merges", "--max-count=30", "-z", "--format=%h%x00%s", head, "--",
+    ])?;
+    if output.is_empty() { return Ok(Vec::new()); }
+    let fields: Vec<_> = output.strip_suffix('\0').ok_or("Git returned incomplete evidence.")?.split('\0').collect();
+    if fields.len() % 2 != 0 { return Err("Git returned invalid evidence.".into()); }
+    let project = repository.file_name().unwrap_or_default().to_string_lossy();
+    fields.chunks_exact(2).map(|pair| {
+        if !(4..=64).contains(&pair[0].len()) || !pair[0].bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("Git returned an invalid evidence citation.".into());
+        }
+        let subject: String = pair[1].chars().map(|char| if char.is_control() { ' ' } else { char }).take(300).collect();
+        Ok(weekly_codex::CommitSource {
+            id: String::new(), project: project.chars().take(100).collect(), sha: pair[0].into(),
+            subject: if subject.trim().is_empty() { "(empty subject)".into() } else { subject.trim().into() },
+        })
+    }).collect()
+}
+
+fn git_workspace_summary(root: &Path, since_days: u64, synthesize: bool) -> Result<WorkspaceSummary, String> {
+    let repositories = git_repositories(root)?;
+    let mut evidence_issue = None;
+    let mut by_project = Vec::new();
+    let since = format!("--since={}", (chrono::Utc::now() - chrono::Duration::days(since_days as i64)).to_rfc3339());
     let mut sections = Vec::new();
     for repository in &repositories {
-        let commits = if git_command(repository, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-            git_command(
-                repository,
-                &["log", &since, "--no-merges", "--pretty=format:- %h %s (%an)", "--max-count=30"],
-            )?
+        let head = git_command(repository, &["rev-parse", "--verify", "HEAD"]).ok();
+        let commits = if let Some(head) = &head {
+            git_command(repository, &[
+                "log", &since, "--no-merges", "--pretty=format:- %h %s (%an)", "--max-count=30", head, "--",
+            ])?
         } else {
             String::new()
         };
@@ -518,12 +562,18 @@ fn git_workspace_summary(root: &Path, since_days: u64) -> Result<String, String>
 
         let name = repository.file_name().unwrap_or_default().to_string_lossy();
         let mut section = format!("## {name}\n\nPath: `{}`\n", repository.display());
-        if commits.is_empty() {
-            section.push_str("\nNo commits in this period.\n");
-        } else {
+        if let Some(head) = head.filter(|_| !commits.is_empty()) {
             section.push_str("\n### Commits\n\n");
             section.push_str(&commits);
             section.push('\n');
+            if synthesize && evidence_issue.is_none() {
+                match weekly_commit_sources(repository, &since, &head) {
+                    Ok(sources) => by_project.push(sources.into_iter()),
+                    Err(_) => evidence_issue = Some("The Git evidence could not be collected.".into()),
+                }
+            }
+        } else {
+            section.push_str("\nNo commits in this period.\n");
         }
         if !status.is_empty() {
             section.push_str("\n### Uncommitted changes\n\n```text\n");
@@ -539,14 +589,27 @@ fn git_workspace_summary(root: &Path, since_days: u64) -> Result<String, String>
         sections.push(section);
     }
 
-    if sections.is_empty() {
-        Ok(format!(
-            "No commits or uncommitted changes were found across {} repositories.",
-            repositories.len()
-        ))
-    } else {
-        Ok(sections.join("\n"))
+    // Sample one recent commit per repository per round so one busy project cannot
+    // consume the whole evidence budget before other projects are represented.
+    let mut sources = Vec::new();
+    while sources.len() < weekly_codex::MAX_SOURCES && by_project.iter().any(|items| items.len() > 0) {
+        for commits in &mut by_project {
+            if let Some(mut item) = commits.next() {
+                item.id = format!("C{:03}", sources.len() + 1);
+                sources.push(item);
+                if sources.len() == weekly_codex::MAX_SOURCES { break; }
+            }
+        }
     }
+
+    let raw = if repositories.is_empty() {
+        "No Git repositories were found in the projects folder.".into()
+    } else if sections.is_empty() {
+        format!("No commits or uncommitted changes were found across {} repositories.", repositories.len())
+    } else {
+        sections.join("\n")
+    };
+    Ok(WorkspaceSummary { raw, sources, evidence_issue })
 }
 
 fn create_zip(source: &Path, destination: &Path) -> Result<(), String> {
@@ -726,9 +789,36 @@ mod tests {
         fs::create_dir_all(&repository).unwrap();
         assert!(Command::new("git").args(["init", "-q"]).arg(&repository).status().unwrap().success());
         fs::write(repository.join("README.md"), "# New project\n").unwrap();
-        let summary = git_workspace_summary(&root, 7).unwrap();
+        let summary = git_workspace_summary(&root, 7, false).unwrap().raw;
         assert!(summary.contains("## new-project"));
         assert!(summary.contains("README.md"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn weekly_codex_payload_contains_only_commit_subjects_and_project_names() {
+        let root = std::env::temp_dir().join(format!("conduit-weekly-evidence-{}", uuid::Uuid::new_v4()));
+        let repository = root.join("sample-project");
+        fs::create_dir_all(&repository).unwrap();
+        for args in [
+            &["init", "-q"][..], &["config", "user.name", "Private Author"],
+            &["config", "user.email", "private@example.invalid"], &["config", "commit.gpgSign", "false"],
+            &["commit", "--allow-empty", "-m", "Add CSV exports", "-m", "PRIVATE COMMIT BODY"],
+        ] {
+            git_command(&repository, args).unwrap();
+        }
+        fs::write(repository.join("private-worktree.txt"), "PRIVATE CONTENT").unwrap();
+        let raw = git_workspace_summary(&root, 7, false).unwrap();
+        let enriched = git_workspace_summary(&root, 7, true).unwrap();
+        assert_eq!(raw.raw, enriched.raw);
+        assert!(raw.sources.is_empty());
+        assert!(raw.raw.contains("Private Author"));
+        assert!(raw.raw.contains("private-worktree.txt"));
+        assert!(enriched.evidence_issue.is_none());
+        assert_eq!(enriched.sources.len(), 1);
+        assert_eq!(serde_json::to_value(&enriched.sources[0]).unwrap(), serde_json::json!({
+            "id": "C001", "project": "sample-project", "subject": "Add CSV exports",
+        }));
         fs::remove_dir_all(root).unwrap();
     }
 

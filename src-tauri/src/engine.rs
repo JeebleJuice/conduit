@@ -305,6 +305,31 @@ fn collision_safe(destination: PathBuf) -> PathBuf {
     destination
 }
 
+fn write_new_file(destination: &Path, content: &str) -> Result<PathBuf, String> {
+    use std::io::Write;
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    // A second process can claim a planned filename between preview and writing.
+    // Use exclusive creation and report the name that was actually written.
+    for _ in 0..10 {
+        let candidate = collision_safe(destination.to_path_buf());
+        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(content.as_bytes()) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(error.to_string());
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("Could not find an unused output filename.".into())
+}
+
 fn plan_operations(
     workflow: &Workflow,
     ordered: &[&WorkflowNode],
@@ -428,6 +453,9 @@ fn plan_operations(
                 },
                 warning: match node.data.node_type.as_str() {
                     "http_request" => Some("External effects cannot be undone".into()),
+                    "git_summary" if crate::weekly_codex::enabled(node) => {
+                        Some("Runs send selected Git subjects and project names to Codex for reviewed weekly highlights. The raw report stays in the note.".into())
+                    }
                     "kmail_cleanup" if string_config(node, "mode").as_deref() == Some("preview_and_apply") => {
                         Some("Creates a fresh preview, then moves those messages to Cleanup Review; nothing is deleted".into())
                     }
@@ -468,6 +496,8 @@ fn perform_operations(
     on_progress: Option<&dyn Fn(ProgressEvent)>,
 ) -> Result<(), String> {
     let mut context = initial_context.unwrap_or_default().to_owned();
+    let mut weekly_highlights = Vec::new();
+    let mut written_weekly_note: Option<(String, &'static str)> = None;
     for (sequence, operation) in operations.iter_mut().enumerate() {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Run stopped by user".into());
@@ -478,9 +508,16 @@ fn perform_operations(
             .find(|node| node.id == operation.node_id)
             .ok_or("An action node no longer exists")?;
         if operation.action == "notification" {
-            operation.destination = operation.destination.as_ref().map(|message| message.replace("{input}", &context));
+            operation.destination = operation.destination.as_ref().map(|message| {
+                let message = message.replace("{input}", &context);
+                if let Some((note, status)) = &written_weekly_note {
+                    format!("{message}\n{status} · {}", crate::compact_path(note))
+                } else {
+                    message
+                }
+            });
         }
-        if actions::run(operation, node, &mut context)? {
+        if actions::run(operation, node, &mut context, &mut weekly_highlights, cancelled)? {
             if matches!(operation.action.as_str(), "compress" | "media_convert") {
                 database::record_operation(
                     db_path,
@@ -612,13 +649,16 @@ fn perform_operations(
                             Utc::now().format("%Y-%m-%d")
                         )
                     });
-                    let content = expand_template(&content, None);
-                    let content = apply_form_values(&content, workflow).replace("{input}", &context);
-                    if let Some(parent) = Path::new(destination).parent() {
-                        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                    let template = apply_form_values(&expand_template(&content, None), workflow);
+                    let content = crate::weekly_codex::render_note(&template, &context, &weekly_highlights);
+                    let actual = write_new_file(Path::new(destination), &content)?;
+                    let actual = actual.display().to_string();
+                    database::record_operation(db_path, run_id, sequence, "write_text", None, Some(&actual))?;
+                    operation.destination = Some(actual.clone());
+                    if let Some(latest) = weekly_highlights.last() {
+                        operation.warning = Some(latest.status().into());
+                        written_weekly_note = Some((actual, latest.status()));
                     }
-                    fs::write(destination, content).map_err(|error| error.to_string())?;
-                    database::record_operation(db_path, run_id, sequence, "write_text", None, Some(destination))?;
                 }
             }
             "checksum" => {
@@ -736,6 +776,11 @@ pub(crate) fn execute(
             files.len(),
             if files.len() == 1 { "" } else { "s" }
         )
+    } else if let Some(note) = operations.iter().rev().find(|operation| {
+        operation.action == "write_text" && operation.destination.is_some() && operation.warning.is_some()
+    }) {
+        let name = Path::new(note.destination.as_deref().unwrap_or_default()).file_name().unwrap_or_default().to_string_lossy();
+        format!("{} · {name}", note.warning.as_deref().unwrap_or_default())
     } else {
         format!(
             "{trigger}: completed {} planned action{}",
@@ -771,6 +816,71 @@ pub(crate) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "uses the signed-in Codex CLI and network"]
+    fn weekly_note_workflow_journals_the_new_file_with_reviewed_highlights() {
+        let parent = std::env::temp_dir().join(format!("conduit-note-repro-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&parent).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let cleanup = Cleanup(parent);
+        let repo = cleanup.0.join("fictional-project");
+        fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..], &["config", "user.name", "Fictional Developer"],
+            &["config", "user.email", "test@example.invalid"], &["config", "commit.gpgSign", "false"],
+            &["commit", "--allow-empty", "-m", "Add CSV report export"],
+            &["commit", "--allow-empty", "-m", "Document the CSV filter"],
+        ] {
+            assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+        }
+        let destination = cleanup.0.join("weekly.md");
+        fs::write(&destination, "Existing weekly note with personal notes").unwrap();
+        let db_path = cleanup.0.join("conduit.sqlite3");
+        database::initialize(&db_path).unwrap();
+        let workflow: Workflow = serde_json::from_value(serde_json::json!({
+            "id":"weekly-dev-note","name":"Weekly development note","permissions":[cleanup.0],
+            "nodes":[
+                {"id":"start","data":{"label":"Start","kind":"trigger","nodeType":"manual"}},
+                {"id":"git","data":{"label":"Git","kind":"action","nodeType":"git_summary",
+                    "config":{"repository":repo,"sinceDays":7,"synthesizeWithCodex":true}}},
+                {"id":"note","data":{"label":"Note","kind":"action","nodeType":"write_text",
+                    "config":{"destination":destination,"content":"# Development week\n\n## Repository activity\n\n{input}\n\n## Weekly review\n"}}},
+                {"id":"notify","data":{"label":"Notify","kind":"action","nodeType":"notification","config":{"message":"Weekly note ready"}}}
+            ],
+            "edges":[{"source":"start","target":"git"},{"source":"git","target":"note"},{"source":"note","target":"notify"}]
+        })).unwrap();
+        database::sync_workflow(&db_path, &workflow).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let dry = execute(&workflow, true, &db_path, "manual", None, false, &cancelled, None, None).unwrap();
+        assert!(dry.operations[0].warning.as_deref().unwrap().contains("send selected Git subjects"));
+        assert!(!cleanup.0.join("weekly-2.md").exists());
+        let run = execute(&workflow, false, &db_path, "manual", None, false, &cancelled, None, None).unwrap();
+        let note = database::written_note(&db_path, &run.run.id, None).unwrap();
+        assert!(note.ends_with("weekly-2.md"));
+        assert_eq!(fs::read_to_string(destination).unwrap(), "Existing weekly note with personal notes");
+        let body = fs::read_to_string(&note).unwrap();
+        assert!(body.find("## Codex highlights").unwrap() < body.find("## Repository activity").unwrap());
+        assert!(body.contains("Add CSV report export"));
+        assert!(run.run.message.contains("Codex highlights added"), "{body}");
+        assert!(run.operations.iter().filter_map(|operation| operation.destination.as_ref())
+            .any(|value| value.contains("Codex highlights added") && value.contains("weekly-2.md")));
+        assert!(database::written_note(&db_path, &run.run.id, Some("/tmp/other.md")).is_err());
+    }
+
+    #[test]
+    fn exclusive_write_keeps_a_file_that_arrived_after_preview() {
+        let parent = std::env::temp_dir().join(format!("conduit-note-collision-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&parent).unwrap();
+        let destination = parent.join("note.md");
+        fs::write(&destination, "Existing note").unwrap();
+        let new_path = write_new_file(&destination, "New content").unwrap();
+        assert!(new_path.ends_with("note-2.md"));
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "Existing note");
+        assert_eq!(fs::read_to_string(&new_path).unwrap(), "New content");
+        fs::remove_dir_all(parent).unwrap();
+    }
 
     #[test]
     fn collision_names_do_not_overwrite() {

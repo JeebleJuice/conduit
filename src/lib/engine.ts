@@ -227,6 +227,11 @@ export async function removeSecret(name: string): Promise<void> {
   await invoke("remove_secret", { name });
 }
 
+export async function openWrittenNote(runId: string, destination?: string): Promise<void> {
+  if (!isTauri()) throw new Error("Open written notes from the desktop app.");
+  return invoke("open_written_note", { runId, destination: destination ?? null });
+}
+
 export async function undoRun(runId: string): Promise<number> {
   if (!isTauri()) return 0;
   return invoke<number>("undo_run", { runId });

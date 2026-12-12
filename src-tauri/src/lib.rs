@@ -5,6 +5,7 @@ mod downloads;
 mod engine;
 mod models;
 mod removable;
+mod weekly_codex;
 
 use models::{CapabilityStatus, EngineResult, PreviewOperation, RunRecord, WorkerHealth, Workflow, WorkflowRuntimeStatus};
 use std::{
@@ -31,20 +32,55 @@ struct AppState {
 }
 
 #[tauri::command]
-fn execute_workflow(
+async fn execute_workflow(
     workflow: Workflow,
     dry_run: bool,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<EngineResult, String> {
-    let _guard = state.execution_lock.lock().map_err(|_| "Execution lock is unavailable")?;
-    state.cancelled.store(false, Ordering::Relaxed);
-    database::sync_workflow(&state.db_path, &workflow)?;
-    let result = engine::execute(&workflow, dry_run, &state.db_path, "manual", None, false, &state.cancelled, None, None)?;
+    let db_path = state.db_path.clone();
+    let execution_lock = state.execution_lock.clone();
+    let cancelled = state.cancelled.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = execution_lock.lock().map_err(|_| "Execution lock is unavailable")?;
+        cancelled.store(false, Ordering::Relaxed);
+        database::sync_workflow(&db_path, &workflow)?;
+        engine::execute(&workflow, dry_run, &db_path, "manual", None, false, &cancelled, None, None)
+    }).await.map_err(|error| error.to_string())??;
     if !dry_run {
         send_notifications(&app, &result);
     }
     Ok(result)
+}
+
+fn obsidian_note_uri(path: &Path) -> Result<String, String> {
+    let path = path.to_str().ok_or("Obsidian needs a note path that can be represented as UTF-8.")?;
+    let mut uri = reqwest::Url::parse("obsidian://open").expect("fixed Obsidian URI");
+    uri.query_pairs_mut().append_pair("path", path);
+    // Obsidian documents percent-encoded spaces. Literal plus signs are already encoded.
+    Ok(uri.to_string().replace('+', "%20"))
+}
+
+#[tauri::command]
+async fn open_written_note(run_id: String, destination: Option<String>, state: State<'_, AppState>) -> Result<(), String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let written = database::written_note(&db_path, &run_id, destination.as_deref())?;
+        let resolved = written.canonicalize().map_err(|_| "The generated note was moved or deleted.")?;
+        if resolved != written || !resolved.is_file() {
+            return Err("The generated note no longer points to its original file.".into());
+        }
+        let status = std::process::Command::new("xdg-open").arg(obsidian_note_uri(&resolved)?)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status().map_err(|_| "Could not launch Obsidian.")?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("Could not open the note in Obsidian. Check that Obsidian is installed and registered with your desktop.".into())
+        }
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -204,6 +240,15 @@ mod notification_tests {
     }
 
     #[test]
+    fn written_notes_use_obsidian_with_an_exact_encoded_path() {
+        let note = Path::new("/vault/Weekly/Æ & notes+1 #2.md");
+        let uri = obsidian_note_uri(note).unwrap();
+        assert_eq!(uri, "obsidian://open?path=%2Fvault%2FWeekly%2F%C3%86%20%26%20notes%2B1%20%232.md");
+        let parsed = reqwest::Url::parse(&uri).unwrap();
+        assert_eq!(parsed.query_pairs().collect::<Vec<_>>(), vec![("path".into(), note.to_str().unwrap().into())]);
+    }
+
+    #[test]
     fn download_notification_names_the_file_and_destination() {
         let home = dirs::home_dir().unwrap();
         let result = EngineResult {
@@ -357,6 +402,7 @@ pub fn run() {
             ,store_secret
             ,remove_secret
             ,undo_run
+            ,open_written_note
         ])
         .run(tauri::generate_context!())
         .expect("error while running Conduit");

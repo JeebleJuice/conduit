@@ -40,3 +40,16 @@ button { color: inherit; }
 @keyframes pulse { 50% { opacity: .35; } }
 @media (max-width: 1250px) { .builder-shell { grid-template-columns: 190px minmax(480px,1fr) 215px; }.workflow-rail { width: 220px; flex-basis: 220px; }.topbar { grid-template-columns: 220px 1fr auto; }.header-actions .saved { display: none; } }
 @media (max-width: 1100px) { .builder-shell { grid-template-columns: 190px minmax(0,1fr); }.inspector { display: none; }.workflow-rail { width: 210px; flex-basis: 210px; }.topbar { grid-template-columns: 210px 1fr auto; }.header-actions button:nth-of-type(1) { display: none; }.brand small { display: none; } }
+
+.codex-summary-setting { margin: 15px 0; }
+.inspector .codex-summary-setting label { display: flex; align-items: center; gap: 7px; margin: 0 0 5px; }
+.inspector .codex-summary-setting input { width: auto; height: auto; margin: 0; }
+.codex-summary-setting p { font-size: 10px; line-height: 1.5; margin: 0; color: #a7afa1; }
+
+.note-output { margin: 8px 18px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 5px; font-size: 11px; }
+.note-output strong, .note-output code { display: block; overflow-wrap: anywhere; }
+.note-output code { margin-top: 4px; color: #a7afa1; }
+.note-actions { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; }
+.note-actions .primary-wide { display: flex; align-items: center; justify-content: center; gap: 6px; margin: 0; }
+.note-done { border: 1px solid var(--line); border-radius: 5px; padding: 8px; background: transparent; color: inherit; }
+.history-run-actions { display: flex; flex-wrap: wrap; gap: 4px; }

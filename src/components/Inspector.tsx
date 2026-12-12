@@ -54,6 +54,12 @@ export function Inspector({ node, permissions, onChange, onDelete, onClose }: { 
     <div className="inspector-head"><div><span>{node.data.kind}</span><h2>{node.data.label}</h2></div><button aria-label="Close inspector" onClick={onClose}><X size={17} /></button></div>
     <label>Display name<input value={node.data.label} onChange={(e) => onChange({ ...node, data: { ...node.data, label: e.target.value } })} /></label>
     {fields.map((field) => <label key={field.key}>{field.label}<input type={field.type ?? "text"} value={String(node.data.config[field.key] ?? "")} placeholder={field.placeholder} onChange={(e) => onChange({ ...node, data: { ...node.data, config: { ...node.data.config, [field.key]: field.type === "number" ? Number(e.target.value) : e.target.value } } })} /></label>)}
+    {node.data.nodeType === "git_summary" && <div className="codex-summary-setting">
+      <label><input type="checkbox" checked={node.data.config.synthesizeWithCodex === true} onChange={(event) => onChange({
+        ...node, data: { ...node.data, config: { ...node.data.config, synthesizeWithCodex: event.target.checked } },
+      })} /> Add reviewed Codex highlights</label>
+      <p>Uses your Codex CLI login. Sends project names and selected commit subjects to Codex when the workflow runs. The raw summary stays in the note.</p>
+    </div>}
     <div className="safety-note"><ShieldCheck size={16} /><div><strong>Guardrails active</strong><p>Overwrite is off. Paths are checked again before every run.</p></div></div>
     <button className="delete-node" onClick={onDelete}><Trash2 size={15} /> Delete node</button>
   </aside>;

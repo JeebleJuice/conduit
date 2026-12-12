@@ -1,12 +1,12 @@
 import { addEdge, Background, BackgroundVariant, Controls, MiniMap, ReactFlow, ReactFlowProvider, useEdgesState, useNodesState, type Connection, type Edge, type NodeMouseHandler } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { Activity, ArchiveRestore, Check, ChevronDown, CircleAlert, Copy, Download, Ellipsis, FileClock, FolderLock, History, LayoutDashboard, Pause, Play, Plus, Save, Search, Settings, ShieldCheck, Sparkles, Square, Upload, X } from "lucide-react";
+import { Activity, ArchiveRestore, Check, ChevronDown, CircleAlert, Copy, Download, Ellipsis, ExternalLink, FileClock, FolderLock, History, LayoutDashboard, Pause, Play, Plus, Save, Search, Settings, ShieldCheck, Sparkles, Square, Upload, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ConduitNode } from "./components/ConduitNode";
 import { Inspector } from "./components/Inspector";
 import { NodeLibrary } from "./components/NodeLibrary";
 import { initialWorkflows } from "./data";
-import { executeWorkflow, getCapabilityStatuses, getRunHistory, getWorkerHealth, getWorkflowStatuses, loadRuns, loadWorkflows, saveWorkflows, setWorkflowEnabled, stopCurrentRun, storeSecret, syncWorkflowDefinitions, undoRun, validateWorkflow } from "./lib/engine";
+import { executeWorkflow, getCapabilityStatuses, getRunHistory, getWorkerHealth, getWorkflowStatuses, isTauri, loadRuns, loadWorkflows, openWrittenNote, saveWorkflows, setWorkflowEnabled, stopCurrentRun, storeSecret, syncWorkflowDefinitions, undoRun, validateWorkflow } from "./lib/engine";
 import type { CapabilityStatus, ConduitNodeData, EngineResult, RunRecord, WorkerHealth, Workflow, WorkflowNode, WorkflowRuntimeStatus } from "./types";
 import "./styles.css";
 
@@ -67,6 +67,17 @@ function Builder({ workflow, onUpdate, onRun }: { workflow: Workflow; onUpdate: 
 }
 
 function RunDialog({ result, dryRun, onClose }: { result?: EngineResult; dryRun: boolean; onClose: () => void }) {
+  const [openError, setOpenError] = useState("");
+  const note = !dryRun && result?.run.status === "success"
+    ? result.operations.find((operation) => operation.action === "write_text" && operation.destination?.toLowerCase().endsWith(".md"))
+    : undefined;
+  const openNote = async () => {
+    if (!result || !note?.destination) return;
+    try {
+      setOpenError("");
+      await openWrittenNote(result.run.id, note.destination);
+    } catch (reason) { setOpenError(String(reason)); }
+  };
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
     window.addEventListener("keydown", closeOnEscape);
@@ -82,18 +93,34 @@ function RunDialog({ result, dryRun, onClose }: { result?: EngineResult; dryRun:
       <p>{result?.run.message}</p>
     </div>
     <div className="operation-list">{result?.operations.map((operation, index) => <div key={`${operation.nodeId}-${index}-${operation.source ?? ""}`}><Check size={15} /><span><strong>{operation.nodeLabel}</strong><small>{operation.destination || operation.action}</small></span>{operation.warning && <em>{operation.warning}</em>}</div>)}</div>
+    {note?.destination && note.warning && <div className="note-output"><strong>{note.warning}</strong><code>{note.destination}</code></div>}
+    {openError && <p className="note-output" role="alert">{openError}</p>}
     <div className="dialog-footer">
       <div className="dialog-summary"><span><b>{result?.operations.length ?? 0}</b> actions</span><span><b>{result?.run.files ?? 0}</b> files</span><span><b>{result?.run.durationMs ?? 0}ms</b> elapsed</span></div>
-      <button type="button" autoFocus className="primary-wide" onClick={onClose}>Done</button>
+      {isTauri() && note ? <div className="note-actions">
+        <button type="button" autoFocus className="primary-wide" onClick={() => void openNote()}><ExternalLink size={15} /> Open generated note</button>
+        <button type="button" className="note-done" onClick={onClose}>Done</button>
+      </div> : <button type="button" autoFocus className="primary-wide" onClick={onClose}>Done</button>}
     </div>
   </section></div>;
 }
 
 function HistoryView({ runs, onUndo }: { runs: RunRecord[]; onUndo: (run: RunRecord) => void }) {
+  const [openError, setOpenError] = useState("");
+  const showNote = async (id: string) => {
+    setOpenError("");
+    try { await openWrittenNote(id); }
+    catch (reason) { setOpenError(String(reason)); }
+  };
   const exportLog = () => { const url = URL.createObjectURL(new Blob([JSON.stringify(runs, null, 2)], { type: "application/json" })); const anchor = document.createElement("a"); anchor.href = url; anchor.download = "conduit-run-history.json"; anchor.click(); URL.revokeObjectURL(url); };
   return <div className="history-view"><div className="page-title"><div><span className="eyebrow">Activity</span><h1>Execution history</h1><p>Every run remains inspectable. Conduit never works invisibly.</p></div><button onClick={exportLog}><Download size={15} /> Export log</button></div>
+    {openError && <p role="alert">{openError}</p>}
     <div className="history-table"><div className="history-header"><span>Workflow</span><span>Started</span><span>Duration</span><span>Files</span><span>Status</span><span>Undo</span></div>
-      {runs.length ? runs.map((run) => <div className="history-row" key={run.id}><span><b>{run.workflowName}</b><small>{run.message}</small></span><span>{new Date(run.startedAt).toLocaleString()}</span><span>{run.durationMs} ms</span><span>{run.files}</span><span><i className={`status-pill ${run.status}`}>{run.status}</i></span><span>{run.reversible ? <button className="undo-button" onClick={() => onUndo(run)}><ArchiveRestore size={14} /> Review</button> : <em>Not reversible</em>}</span></div>) : <div className="empty-history"><FileClock size={35} /><h3>No runs yet</h3><p>Preview or run a workflow to create its first record.</p></div>}
+      {runs.length ? runs.map((run) => <div className="history-row" key={run.id}><span><b>{run.workflowName}</b><small>{run.message}</small></span><span>{new Date(run.startedAt).toLocaleString()}</span><span>{run.durationMs} ms</span><span>{run.files}</span><span><i className={`status-pill ${run.status}`}>{run.status}</i></span><span className="history-run-actions">
+        {isTauri() && run.status === "success" && run.workflowId === "weekly-dev-note" &&
+          <button className="undo-button" onClick={() => void showNote(run.id)}><ExternalLink size={14} /> Open note</button>}
+        {run.reversible && <button className="undo-button" onClick={() => onUndo(run)}><ArchiveRestore size={14} /> Review</button>}
+      </span></div>) : <div className="empty-history"><FileClock size={35} /><h3>No runs yet</h3><p>Preview or run a workflow to create its first record.</p></div>}
     </div>
   </div>;
 }
